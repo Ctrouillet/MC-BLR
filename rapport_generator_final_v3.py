@@ -301,7 +301,7 @@ def convertir_en_pdf(docx_path):
         return None
 
 
-def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=None, photos_fn=None):
+def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=None, photos_fn=None, resume_full=None):
     """Génère le HTML des blocs événements (avec vrais emoji).
     Tous les textes sont réécrits en 1 seul appel API via batch_fn.
     Si `resume` est une liste, y ajoute (heure, type, description) pour le récapitulatif."""
@@ -339,6 +339,8 @@ def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=No
         type_txt = parse_fn(m.group(2).strip() if m else entete)
         if resume is not None:
             resume.append((heure, type_txt, desc))
+        if resume_full is not None:
+            resume_full.append({'heure': heure, 'type': type_txt, 'description': desc, 'action': action})
         parts_out.append(
             f'<div class="evt-block"><div class="evt-hdr">'
             f'<span class="evt-time">{h(heure)}</span>'
@@ -491,6 +493,8 @@ def generer_pdf_html_mc(ctx):
     # ── Photos associées à une ronde / un événement ───────────────────────────
     _pm = ctx.get('photos_meta') or []
     _utilisees = set()
+    _evts_full = []
+    _rondes_list = []
 
     def _photos_pour(kind, num, heure, legende):
         """Photos dont le nom porte R<n>/E<n> : on privilégie l'heure, sinon le numéro."""
@@ -517,7 +521,7 @@ def generer_pdf_html_mc(ctx):
 
     evt_html = _mc_html_events(ctx['evenements_brut'], ctx['parse_type_evt'],
                                ctx['professionnaliser'], ctx.get('professionnaliser_batch'),
-                               _resume_evts, photos_fn=_photos_evt)
+                               _resume_evts, photos_fn=_photos_evt, resume_full=_evts_full)
 
     # ── Textes professionnalisés : description, actions, récapitulatif ───────
     def _bloc_txt(titre, txt):
@@ -646,6 +650,7 @@ def generer_pdf_html_mc(ctx):
         if not _entries:
             _entries = [_rt]
         _bullets_html = ''
+        _rondes_list = list(_entries)
         for _n, e in enumerate(_entries, 1):
             _hh = _norm_h(e)
             _bullets_html += (
@@ -720,6 +725,33 @@ def generer_pdf_html_mc(ctx):
             '<span class="sec-ttl">Photos / Annexes</span></div>'
             f'<table class="photo-tbl">{_rows}</table>'
         )
+
+    if ctx.get('apercu'):
+        _ev_html = ''.join(
+            '<div style="border-left:3px solid #C9A84C;padding:6px 10px;margin-bottom:8px;background:#ffffff">'
+            f'<b>{h(e["heure"])} — {h(e["type"])}</b><br>{h(e["description"])}<br><i>Action : {h(e["action"])}</i></div>'
+            for e in _evts_full) or '<div style="font-size:13px;color:#555">Aucun événement détaillé.</div>'
+        _ro_html = ''.join(f'<div style="font-size:13px">&#9658; {h(r)}</div>' for r in _rondes_list) \
+                   or '<div style="font-size:13px;color:#555">Aucune ronde détaillée.</div>'
+        ctx.setdefault('apercu_out', {}).update({
+            'evenements_html': _ev_html, 'rondes_html': _ro_html,
+            'rondes': _rondes_list, 'evenements': _evts_full, 'synthese': _recap,
+            'nb_rondes': str(ctx.get('nb_rondes', '')), 'nb_incidents': str(ctx.get('nb_incidents', '')),
+        })
+        return 'APERCU'
+
+    # ── Libellé de validation selon le mode ─────────────────────────────────
+    _mode = str(ctx.get('mode_validation') or '').strip().lower()
+    _vp = ctx.get('valide_par') or ''
+    if _mode == 'auto':
+        _val_titre = "☑ Validé automatiquement"
+        _val_ligne = f"Validé automatiquement par Jet Guards — {h(_vp)}, responsable" if _vp else "Validé automatiquement par Jet Guards"
+    elif _mode == 'relu':
+        _val_titre = "☑ Relu et validé"
+        _val_ligne = f"Relu et validé par : {h(_vp)}"
+    else:
+        _val_titre = "☑ Rapport validé"
+        _val_ligne = f"Validé par : {h(_vp)}"
 
     html_doc = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
 <style>
@@ -930,8 +962,8 @@ body{{font-family:Arial,{_ef};font-size:9pt;color:#222222;background:white;
     {_sig_html(ctx.get('sig_agent'))}
   </div>
   <div class="sig-box">
-    <div class="sig-box-title">☑ Rapport validé</div>
-    <div class="sig-name"{'' if ctx.get('valide_par') else ' style="color:#9A9A9A"'}>Validé par : {h(ctx.get('valide_par') or '')}</div>
+    <div class="sig-box-title">{_val_titre}</div>
+    <div class="sig-name"{'' if ctx.get('valide_par') else ' style="color:#9A9A9A"'}>{_val_ligne}</div>
     <div class="sig-name"{'' if ctx.get('date_validation') else ' style="color:#9A9A9A"'}>Date : {h(ctx.get('date_validation') or '')}</div>
     {_sig_html(ctx.get('sig_resp'))}
   </div>
@@ -1637,7 +1669,19 @@ def generer_main_courante():
         logger.info("Photos associées : %s", [(m['kind'], m['num'], m['heure']) for m in photos_meta])
         valide_par    = str(data.get("valide_par", "") or "").strip()
         _dv_raw       = str(data.get("date_validation", "") or "").strip()
+        mode_validation = str(data.get("mode_validation", "") or "").strip().lower()
+        apercu        = str(data.get("apercu", "") or "").strip().lower() in ("1", "true", "oui", "yes")
         date_validation_txt = ""
+        if _dv_raw and re.search(r'\d{1,2}:\d{2}', _dv_raw):
+            try:  # date + heure réelles (ISO), affichées à l'heure de Paris
+                from zoneinfo import ZoneInfo
+                _d = datetime.fromisoformat(_dv_raw.replace('Z', '+00:00').replace(' ', 'T', 1))
+                if _d.tzinfo is not None:
+                    _d = _d.astimezone(ZoneInfo("Europe/Paris"))
+                date_validation_txt = _d.strftime("%d-%m-%Y à %Hh%M")
+                _dv_raw = ""
+            except Exception as _e:
+                logger.warning("Date de validation non lue (%s) : %s", _dv_raw[:30], _e)
         if _dv_raw:
             date_validation_txt = _dv_raw[:10]
             for _fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
@@ -2417,6 +2461,9 @@ def generer_main_courante():
                 'photos':       photos_uris,
                 'photos_meta':  photos_meta,
                 'valide_par':   valide_par,
+                'mode_validation': mode_validation,
+                'apercu':       apercu,
+                'apercu_out':   {},
                 'date_validation': date_validation_txt,
                 'site_nom':     site_nom,
                 'id_vacation':  id_vacation,
@@ -2430,6 +2477,11 @@ def generer_main_courante():
                 'out_dir':      TEMP_DIR,
             }
             pdf_path = generer_pdf_html_mc(ctx_wp)
+            if pdf_path == 'APERCU':
+                _o = ctx_wp.get('apercu_out', {})
+                _o.update({'id_vacation': id_vacation, 'site': site_nom, 'agent': agent_nom,
+                           'date_vacation': date_vacation})
+                return jsonify(_o)
         if not pdf_path:
             logger.warning("WeasyPrint indisponible ou échec → fallback LibreOffice")
             pdf_path = convertir_en_pdf(docx_path)
@@ -2451,6 +2503,128 @@ def generer_main_courante():
     except Exception as e:
         logger.error("Erreur Main Courante: " + str(e), exc_info=True)
         return jsonify({"error": str(e)}), 500
+
+
+
+# ════════════════════════════════════════════════════════════════════
+#  IDENTIFICATION AGENT — rapprochement tolérant du nom saisi
+#  POST /identifier-agent  {"nom": "dupont jean"}
+#  Variables Render : NOTION_TOKEN et AGENT_API_KEY (obligatoires), AGENTS_DB_ID (option)
+#  Make doit envoyer l'en-tête  X-API-Key: <AGENT_API_KEY>
+# ════════════════════════════════════════════════════════════════════
+import unicodedata as _ud, difflib as _dl, time as _time
+
+_AGENTS_DB = os.environ.get("AGENTS_DB_ID", "214a12376ab3802d86a0c166920a50c3")
+_AGENTS_CACHE = {"t": 0, "rows": []}
+
+def _ag_norm(s):
+    s = _ud.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", " ", s)   # dates éventuelles
+    s = re.sub(r"[^a-z ]+", " ", s)                           # tirets, points, chiffres
+    return [t for t in s.split() if len(t) > 1 or s.strip() == t]
+
+def _ag_affiche(nom):
+    """Nom propre pour la fiche : sans date ni texte parasite."""
+    nom = re.sub(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", "", str(nom or ""))
+    return re.sub(r"\s{2,}", " ", nom).strip(" -–")
+
+def _ag_charger(force=False):
+    if not force and _AGENTS_CACHE["rows"] and _time.time() - _AGENTS_CACHE["t"] < 600:
+        return _AGENTS_CACHE["rows"]
+    token = os.environ.get("NOTION_TOKEN", "")
+    if not token:
+        raise RuntimeError("NOTION_TOKEN absent dans les variables Render")
+    rows, cursor = [], None
+    while True:
+        body = {"page_size": 100}
+        if cursor:
+            body["start_cursor"] = cursor
+        req = urllib.request.Request(
+            "https://api.notion.com/v1/databases/%s/query" % _AGENTS_DB,
+            data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": "Bearer " + token, "Notion-Version": "2022-06-28",
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode())
+        for pg in d.get("results", []):
+            if pg.get("archived") or pg.get("in_trash"):
+                continue
+            titre = "".join(t.get("plain_text", "") for t in
+                            (pg.get("properties", {}).get("Nom", {}).get("title") or []))
+            if titre.strip():
+                rows.append({"id": pg["id"], "nom": titre.strip(), "tok": _ag_norm(titre)})
+        if not d.get("has_more"):
+            break
+        cursor = d.get("next_cursor")
+    _AGENTS_CACHE.update(t=_time.time(), rows=rows)
+    return rows
+
+def _ag_score(saisie, agent):
+    """Score 0..1 indépendant de l'ordre prénom/nom, tolérant aux fautes."""
+    if not saisie or not agent:
+        return 0.0
+    if sorted(saisie) == sorted(agent):
+        return 1.0
+    restants = list(agent)
+    total = 0.0
+    for t in sorted(saisie, key=len, reverse=True):
+        if not restants:
+            break
+        best = max(restants, key=lambda a: _dl.SequenceMatcher(None, t, a).ratio())
+        r = _dl.SequenceMatcher(None, t, best).ratio()
+        if len(t) == 1 and best.startswith(t):      # initiale « J. Dupont »
+            r = 0.9
+        total += r
+        restants.remove(best)
+    return total / max(len(saisie), len(agent))
+
+def identifier_agent_nom(nom_saisi, agents=None):
+    agents = _ag_charger() if agents is None else agents
+    saisie = _ag_norm(nom_saisi)
+    if not saisie:
+        return {"statut": "inconnu", "nom_saisi": nom_saisi, "candidats": []}
+    notes = sorted(((round(_ag_score(saisie, a["tok"]), 3), a) for a in agents),
+                   key=lambda x: x[0], reverse=True)
+    cands = [{"id": a["id"], "nom": _ag_affiche(a["nom"]), "score": sc}
+             for sc, a in notes[:3] if sc >= 0.5]
+    if not cands:
+        return {"statut": "inconnu", "nom_saisi": nom_saisi, "candidats": []}
+    best = cands[0]
+    second = cands[1]["score"] if len(cands) > 1 else 0
+    if best["score"] >= 0.85 and best["score"] - second >= 0.08:
+        return {"statut": "trouve", "id": best["id"], "nom": best["nom"],
+                "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+    # Nom partiel (ex. « Bouguechtouli », « Eitel Ngalle ») : accepté seulement
+    # si UN SEUL agent contient tous les mots saisis (homonymes → à vérifier).
+    if sum(len(t) for t in saisie) >= 5:
+        couvrants = [a for a in agents
+                     if all(max((_dl.SequenceMatcher(None, t, x).ratio() for x in a["tok"]), default=0) >= 0.9
+                            for t in saisie)]
+        if len(couvrants) == 1:
+            a = couvrants[0]
+            return {"statut": "trouve", "id": a["id"], "nom": _ag_affiche(a["nom"]),
+                    "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+    return {"statut": "a_verifier", "id": "", "nom": _ag_affiche(nom_saisi),
+            "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+
+@app.route("/identifier-agent", methods=["POST"])
+def route_identifier_agent():
+    import hmac as _hmac
+    cle = os.environ.get("AGENT_API_KEY", "")
+    recue = request.headers.get("X-API-Key", "")
+    if not cle or not _hmac.compare_digest(cle, recue):
+        logger.warning("identifier-agent : appel refusé (clé absente ou invalide)")
+        return jsonify({"statut": "refuse"}), 401
+    try:
+        d = request.get_json(silent=True) or {}
+        res = identifier_agent_nom(d.get("nom", ""))
+        res["candidats_texte"] = ", ".join("%s (%d%%)" % (c["nom"], round(c["score"] * 100))
+                                            for c in res.get("candidats", []))
+        logger.info("Identification agent → %s", res["statut"])
+        return jsonify(res)
+    except Exception as e:
+        logger.error("identifier-agent : " + str(e), exc_info=True)
+        return jsonify({"statut": "erreur", "id": "", "nom": "", "erreur": str(e)}), 200
 
 
 @app.route("/health", methods=["GET"])
